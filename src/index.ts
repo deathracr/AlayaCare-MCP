@@ -1,8 +1,10 @@
 import "dotenv/config";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { SSEServerTransport } from "@modelcontextprotocol/sdk/server/sse.js";
+import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
+import { isInitializeRequest } from "@modelcontextprotocol/sdk/types.js";
 import http from "http";
+import { randomUUID } from "crypto";
 import { AlayaCareClient } from "./alayacare/client.js";
 import { registerEmployeeTools } from "./tools/employees.js";
 import { registerClientTools } from "./tools/clients.js";
@@ -16,70 +18,87 @@ function requireEnv(name: string): string {
   return val;
 }
 
+function parseBody(req: http.IncomingMessage): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    let data = "";
+    req.on("data", (chunk) => (data += chunk));
+    req.on("end", () => {
+      try {
+        resolve(data ? JSON.parse(data) : undefined);
+      } catch {
+        resolve(undefined);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
 async function main() {
   const baseUrl = requireEnv("ALAYACARE_BASE_URL");
   const username = requireEnv("ALAYACARE_USERNAME");
   const password = requireEnv("ALAYACARE_PASSWORD");
-  const transport = process.env.MCP_TRANSPORT ?? "stdio";
+  const transport = process.env.MCP_TRANSPORT ?? "http";
 
   const alayaCareClient = new AlayaCareClient(baseUrl, username, password);
 
-  const server = new McpServer({
-    name: "alayacare-mcp",
-    version: "1.0.0",
-  });
+  function buildServer(): McpServer {
+    const server = new McpServer({ name: "alayacare-mcp", version: "1.0.0" });
+    registerEmployeeTools(server, alayaCareClient);
+    registerClientTools(server, alayaCareClient);
+    registerScheduleTools(server, alayaCareClient);
+    registerUtilizationTools(server, alayaCareClient);
+    registerGeoTools(server, alayaCareClient);
+    return server;
+  }
 
-  // Register all tool groups
-  registerEmployeeTools(server, alayaCareClient);
-  registerClientTools(server, alayaCareClient);
-  registerScheduleTools(server, alayaCareClient);
-  registerUtilizationTools(server, alayaCareClient);
-  registerGeoTools(server, alayaCareClient);
-
-  if (transport === "sse") {
-    // HTTP/SSE mode — for N8N MCP node or any HTTP-based MCP client
+  if (transport === "http" || transport === "sse") {
+    // HTTP Streamable mode — N8N "HTTP Streamable" MCP node
     const port = parseInt(process.env.MCP_PORT ?? "3000", 10);
-    const sseTransports = new Map<string, SSEServerTransport>();
+    const sessions = new Map<string, StreamableHTTPServerTransport>();
 
     const httpServer = http.createServer(async (req, res) => {
       const url = new URL(req.url ?? "/", `http://localhost:${port}`);
 
-      if (req.method === "GET" && url.pathname === "/sse") {
-        // Client opens SSE connection
-        const sseTransport = new SSEServerTransport("/messages", res);
-        sseTransports.set(sseTransport.sessionId, sseTransport);
+      if (url.pathname === "/mcp") {
+        const body = req.method === "POST" ? await parseBody(req) : undefined;
+        const sessionId = req.headers["mcp-session-id"] as string | undefined;
 
-        res.on("close", () => {
-          sseTransports.delete(sseTransport.sessionId);
-        });
+        let sessionTransport: StreamableHTTPServerTransport;
 
-        await server.connect(sseTransport);
-        return;
-      }
-
-      if (req.method === "POST" && url.pathname === "/messages") {
-        // Client sends a message back on the SSE session
-        const sessionId = url.searchParams.get("sessionId");
-        if (!sessionId) {
-          res.writeHead(400);
-          res.end("Missing sessionId");
+        if (sessionId && sessions.has(sessionId)) {
+          sessionTransport = sessions.get(sessionId)!;
+        } else if (!sessionId && isInitializeRequest(body)) {
+          sessionTransport = new StreamableHTTPServerTransport({
+            sessionIdGenerator: () => randomUUID(),
+            onsessioninitialized: (newId) => {
+              sessions.set(newId, sessionTransport);
+            },
+          });
+          sessionTransport.onclose = () => {
+            if (sessionTransport.sessionId) sessions.delete(sessionTransport.sessionId);
+          };
+          await buildServer().connect(sessionTransport);
+        } else {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              jsonrpc: "2.0",
+              error: { code: -32000, message: "Bad Request: missing or invalid session" },
+              id: null,
+            })
+          );
           return;
         }
 
-        const sseTransport = sseTransports.get(sessionId);
-        if (!sseTransport) {
-          res.writeHead(404);
-          res.end("Session not found");
-          return;
-        }
-
-        await sseTransport.handlePostMessage(req, res);
+        await sessionTransport.handleRequest(req, res, body);
         return;
       }
 
       if (url.pathname === "/health") {
         res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ status: "ok", server: "alayacare-mcp" }));
+        res.end(
+          JSON.stringify({ status: "ok", server: "alayacare-mcp", sessions: sessions.size })
+        );
         return;
       }
 
@@ -89,14 +108,13 @@ async function main() {
 
     httpServer.listen(port, () => {
       console.error(`AlayaCare MCP Server running on http://localhost:${port}`);
-      console.error(`  SSE endpoint:    GET  /sse`);
-      console.error(`  Message endpoint: POST /messages?sessionId=<id>`);
-      console.error(`  Health check:    GET  /health`);
+      console.error(`  MCP endpoint: /mcp  (HTTP Streamable)`);
+      console.error(`  Health check: GET /health`);
     });
   } else {
-    // stdio mode — for local testing and N8N MCP stdio node
+    // stdio mode — for local testing and N8N stdio MCP node
     const stdioTransport = new StdioServerTransport();
-    await server.connect(stdioTransport);
+    await buildServer().connect(stdioTransport);
     console.error("AlayaCare MCP Server running on stdio");
   }
 }
